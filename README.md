@@ -5,7 +5,7 @@ Let an agent work in the browser you already use, then turn reviewed workflows i
 English | [中文](README.zh.md)
 
 
-Additional local ACP agents: **Kimi Code, Qwen Code, OpenCode, and Gemini CLI**. Install and authenticate the chosen CLI, rebuild/reinstall the Tandix companion, reload the extension, and select the agent in the side panel. See [setup, executable overrides, capabilities, and validation limits](docs/local-acp-agents.md). Subscription eligibility depends on the CLI provider and account configuration.
+Additional local ACP agents: **Kimi Code, Qwen Code, OpenCode, and Gemini CLI**. The Windows wizard can install the chosen CLI; on macOS install it separately. Authenticate, reinstall the Tandix companion, reload the extension, and select the agent in the side panel. See [setup, executable overrides, capabilities, and validation limits](docs/local-acp-agents.md). Subscription eligibility depends on the CLI provider and account configuration.
 
 ## Features
 
@@ -22,7 +22,7 @@ Scripts are grouped by purpose; see [scripts/README.md](scripts/README.md) for i
 
 **Windows, without commands:** download [安装网页助手.cmd](https://raw.githubusercontent.com/samchen2009/tandix/main/%E5%AE%89%E8%A3%85%E7%BD%91%E9%A1%B5%E5%8A%A9%E6%89%8B.cmd), save it, and double-click. If your browser displays the script, right-click the link and choose **Save link as**, keeping the `.cmd` extension. This single file downloads the latest wizard, detects architecture and existing tools, installs missing dependencies, builds the extension, registers its companion, and checks connections. No source ZIP, Node, pnpm, or Git is needed beforehand. Inside a source checkout, the same launcher uses that checkout's local code.
 
-On macOS, install **Google Chrome** and **Node.js 22.19+ or 24+ with npm**. The Windows wizard automatically prepares Node.js, private pnpm 11.7.0, Chrome, dsh, WorkBuddy/CodeBuddy CLI and Codex CLI. No Git is required. Downloads require internet access. Compatible existing runtimes and sign-in settings are preserved.
+On macOS, install **Google Chrome** and **Node.js 22.19+ or 24+ with npm**. The Windows wizard automatically prepares Node.js, private pnpm 11.7.0, Chrome, dsh and the selected agent CLI. No Git needs to be preinstalled; selecting Kimi Code also detects and helps install its required Git Bash. Downloads require internet access. Compatible existing runtimes and sign-in settings are preserved.
 
 **macOS**, in Terminal:
 
@@ -42,7 +42,7 @@ Alternatively, download the [macOS script](scripts/install/macos.sh) or [Windows
 
 On the first install, enable **Developer mode** in `chrome://extensions`, choose **Load unpacked**, and select the printed folder (normally `~/.dsh/browser-extension`). Windows waits for extension loading, registers the native companion and checks native messaging, WebSocket authentication and session listing. WorkBuddy also gets an ACP session authentication check. If sign-in is needed, the wizard opens the CLI for you to complete it. It never supplies your account passwords or model credentials.
 
-Windows prepares Codex, WorkBuddy and dsh, detects an existing Cursor CLI, and selects the first ready agent in this order: **Codex → Cursor → WorkBuddy → Kimi Code → Qwen Code → OpenCode → Gemini CLI → dsh**. Install and sign in to Cursor CLI separately. Reload the extension and choose Automatic or a specific agent. Configure a provider/model in Tandix Settings for dsh if needed. **No `pnpm start` terminal is required**. Add `-Agent workbuddy` to require WorkBuddy, or `-Agents dsh` to prepare only dsh. The macOS entry point automatically registers or updates the native companion after building. On first install, load the Chrome extension when prompted and return to Terminal to continue; no separate `native:install` command is needed.
+Interactive Windows setup without `-Agent`/`-Agents` offers an agent selection menu and installs the chosen CLI if missing. Automatic prepares Codex, WorkBuddy and dsh, detects other installed CLIs, and selects the first ready agent in this order: **Codex → Cursor → WorkBuddy → Kimi Code → Qwen Code → OpenCode → Gemini CLI → dsh**. Install and sign in to Cursor CLI separately. Reload the extension and select your agent. Configure a provider/model in Tandix Settings for dsh if needed. **No `pnpm start` terminal is required**. Add `-Agent qwen` to prepare only Qwen and the Tandix runtime, or `-Agents dsh` to prepare only dsh. New OpenCode installs use V1, which supports npm on Windows. Existing CLIs are reused. The macOS entry point automatically registers or updates the native companion after building. On first install, load the Chrome extension when prompted and return to Terminal to continue; no separate `native:install` command is needed.
 
 Windows logs and per-agent results are saved to `%LOCALAPPDATA%\Tandix\install.log` and `%LOCALAPPDATA%\Tandix\install-report.json`. A failed selected agent returns a failed installation status. Other agent failures are explicitly reported. If Chrome cannot be installed through the package manager, the wizard opens its official download page and waits for installation.
 
@@ -97,6 +97,7 @@ Google Chrome, Git, Node.js **22.19+ or 24+**, and pnpm are required. macOS also
 | Cursor | Install Cursor CLI with `agent acp` support and run `agent login`; select Cursor explicitly in the sidebar |
 | dsh | Configure a model and credentials in Tandix Settings, or use an existing dsh configuration |
 | WorkBuddy | Install and sign in to a compatible ACP runtime; desktop WorkBuddy login is not automatically reused. See [setup](docs/workbuddy-agent.md) |
+| Kimi Code / Qwen Code / OpenCode / Gemini CLI | Windows can install the selected CLI (V1 for new OpenCode installs); install it separately on macOS. Sign in with your own account. See [setup](docs/local-acp-agents.md) |
 
 ### Local Cursor Agent
 

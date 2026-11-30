@@ -19,7 +19,7 @@
 
 **Windows 免命令安装：**下载 [安装网页助手.cmd](https://raw.githubusercontent.com/samchen2009/tandix/main/%E5%AE%89%E8%A3%85%E7%BD%91%E9%A1%B5%E5%8A%A9%E6%89%8B.cmd)，保存后双击即可。如果浏览器显示脚本文本，右键链接选择「链接另存为」，保留 `.cmd` 后缀。只需这一个文件，无需下载整个源码或预装 Node、pnpm、Git。脚本会自动拉取最新安装向导，检测系统架构和已有组件，安装缺失依赖、构建扩展、注册本机伴随程序并检查连接。源码目录内的同名入口优先使用该目录的本地代码。
 
-macOS 先安装 **Google Chrome** 和 **Node.js 22.19+ 或 24+（含 npm）**。Windows 向导会自动准备 Node.js、私有 pnpm 11.7.0、Chrome、dsh、WorkBuddy/CodeBuddy CLI 和 Codex CLI。不需要 Git。安装与依赖下载需要联网；已有兼容运行时和登录配置会保留。
+macOS 先安装 **Google Chrome** 和 **Node.js 22.19+ 或 24+（含 npm）**。Windows 向导会自动准备 Node.js、私有 pnpm 11.7.0、Chrome、dsh 和所选 Agent CLI，已有兼容运行时和登录配置会保留。无需预装 Git；选择 Kimi Code 时会检测并协助安装其必需的 Git Bash。安装与依赖下载需要联网。
 
 **macOS**，在终端运行：
 
@@ -39,7 +39,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $installer
 
 首次安装时，在 `chrome://extensions` 开启「开发者模式」，选择「加载已解压的扩展程序」，加载脚本打印的目录（默认 `~/.dsh/browser-extension`）。Windows 向导会等待扩展加载、注册本机伴随程序，并实际检查本机消息、WebSocket 和会话列表；WorkBuddy 还会进行 ACP 会话认证检查。账号未登录时，向导会打开对应 CLI，让你完成登录。不会代替你输入账号密码或模型密钥。
 
-Windows 默认准备 Codex、WorkBuddy 和 dsh，并检测已有 Cursor CLI，按 **Codex → Cursor → WorkBuddy → Kimi Code → Qwen Code → OpenCode → Gemini CLI → dsh** 的顺序选择首个连接检查通过的 Agent。Cursor CLI 需自行安装并登录。完成后重新加载扩展，在侧栏选择「自动选择」，或手动指定 Agent。dsh 首次使用还需在设置中选择模型并填写自己的凭据。**不需要手动运行 `pnpm start`**。如主要使用 WorkBuddy，在命令末尾加 `-Agent workbuddy`；仅准备 dsh 可加 `-Agents dsh`。macOS 入口在构建后自动注册或更新本机伴随程序；首次安装按提示加载 Chrome 扩展，回到终端继续即可，无需另跑 `native:install`。
+Windows 无参数交互启动会显示 Agent 选择菜单。选择千问、Kimi、Gemini、OpenCode、Codex 或 WorkBuddy 后，向导自动安装缺失的 CLI；选择「自动」则准备 Codex、WorkBuddy 和 dsh，并检测其他已有 CLI，按 **Codex → Cursor → WorkBuddy → Kimi Code → Qwen Code → OpenCode → Gemini CLI → dsh** 的顺序选择首个连接检查通过的 Agent。Cursor CLI 需自行安装并登录。完成后重新加载扩展，在侧栏选择对应 Agent。dsh 首次使用还需在设置中选择模型并填写自己的凭据。**不需要手动运行 `pnpm start`**。命令末尾加 `-Agent qwen` 可直接准备千问；仅指定一个 Agent 时不额外安装其他 CLI。仅准备 dsh 可加 `-Agents dsh`。macOS 入口在构建后自动注册或更新本机伴随程序；首次安装按提示加载 Chrome 扩展，回到终端继续即可，无需另跑 `native:install`。
 
 Windows 安装日志和逐项连接报告默认保存在 `%LOCALAPPDATA%\Tandix\install.log`、`%LOCALAPPDATA%\Tandix\install-report.json`。某个 Agent 连接失败时会明确列出原因；所选 Agent 未就绪时安装器返回失败，不会把文件构建完成当成连接成功。Chrome 无法通过系统包管理器自动安装时，向导会打开官方下载页并等待你完成安装。
 
@@ -93,7 +93,7 @@ bash ./install.sh
 | Codex | 本机安装可运行的 Codex CLI，并完成登录；通过 Tandix 本机伴随程序连接 |
 | Cursor | 安装支持 `agent acp` 的 Cursor CLI，并运行 `agent login`；在侧栏手动选择 Cursor |
 | dsh | 在 Tandix 设置中配置模型和凭据，或使用已有的 dsh 配置 |
-| Kimi Code / Qwen Code / OpenCode / Gemini CLI | 自行安装并登录支持 ACP 的 CLI，见[接入说明](docs/local-acp-agents.md) |
+| Kimi Code / Qwen Code / OpenCode / Gemini CLI | Windows 向导可自动安装所选 CLI（OpenCode 新安装使用 V1），macOS 自行安装；账号需本人登录，见[接入说明](docs/local-acp-agents.md) |
 | WorkBuddy | 安装并登录兼容 ACP 的运行时；不会自动继承 WorkBuddy 桌面账号，见[接入说明](docs/workbuddy-agent.md) |
 
 ### 本地 Cursor Agent

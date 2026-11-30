@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+POWERSHELL = shutil.which('powershell.exe') or os.environ.get('TANDIX_TEST_POWERSHELL') or shutil.which('pwsh')
 
 
 @unittest.skipIf(os.name == 'nt', 'Unix shell harness')
@@ -189,28 +190,50 @@ class UnixManagedUpdate(unittest.TestCase):
                 self.assertEqual((managed / name).read_text(), 'keep local file', name)
 
 
-@unittest.skipUnless(os.name == 'nt', 'Windows PowerShell harness')
+@unittest.skipUnless(POWERSHELL, 'PowerShell is required (or set TANDIX_TEST_POWERSHELL)')
 class WindowsSourceInstaller(unittest.TestCase):
-    def run_case(self, stage='', healthy=True, agent='dsh', agents=('dsh',), ready_agents=None):
+    def test_private_cli_installation_and_agent_menu(self):
+        with tempfile.TemporaryDirectory(prefix="Tandix installer's files ") as directory:
+            result = subprocess.run([POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                str(ROOT / 'scripts/tests/fixtures/windows-agent-install.ps1'),
+                '-Entry', str(ROOT / 'scripts/install/windows.ps1'), '-TestRoot', directory],
+                text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn('Installer function checks passed.', result.stdout)
+
+    def run_case(self, stage='', healthy=True, agent='dsh', agents=('dsh',), ready_agents=None,
+                 existing_agents=(), failed_install=''):
         with tempfile.TemporaryDirectory(prefix='tandix setup ') as directory:
             work = Path(directory)
             cursor = work / 'scripts/runtime/cursor-bridge.mjs'
             cursor.parent.mkdir(parents=True)
             cursor.write_text('export function findCursorAgent() { return process.execPath }')
+            (cursor.parent / 'runtime-discovery.mjs').write_text('export function findCodex() { return "" }')
+            (cursor.parent / 'acp-agents.mjs').write_text('export function findAcpAgent(id) { '
+                'return (process.env.TEST_EXISTING_AGENTS || "").split(",").includes(id) ? process.execPath : null }')
             harness = work / 'harness.ps1'
             harness.write_text(r'''$ErrorActionPreference = 'Stop'
-. $env:TEST_ENTRY -FunctionsOnly -NonInteractive -Agents ($env:TEST_AGENTS -split ',') -Agent $env:TEST_AGENT -InstallHome (Join-Path $env:TEST_WORK 'install')
+$parameters = @{ FunctionsOnly = $true; NonInteractive = $true; Agent = $env:TEST_AGENT; InstallHome = (Join-Path $env:TEST_WORK 'install') }
+if ($env:TEST_AGENTS) { $parameters.Agents = ($env:TEST_AGENTS -split ',') }
+. $env:TEST_ENTRY @parameters
 $SourceRoot = $env:TEST_WORK
+function Assert-WindowsSetup { }
 function Record([string]$Stage) {
   Add-Content -LiteralPath (Join-Path $env:TEST_WORK 'stages') -Value $Stage
   if ($env:TEST_FAIL_STAGE -eq $Stage) { throw "Simulated $Stage failure" }
 }
-function Ensure-BuildNode { Record 'node'; return (Get-Command node.exe).Source }
+function Ensure-BuildNode { Record 'node'; return $env:TEST_NODE }
 function Install-Toolkit { Record 'pnpm' }
 function Ensure-Chrome { Record 'chrome' }
 function Test-SourceRoot { return $true }
 function Install-Source { Record 'build'; $script:ReadySourceRoot = $env:TEST_WORK }
-function Install-AgentCli { return (Get-Command node.exe).Source }
+function Install-AgentCli {
+  param([string]$Name, [string]$Package)
+  Write-Host ('MOCK-INSTALL:{0}:{1}' -f $Name, $Package)
+  if ($env:TEST_INSTALL_FAIL -eq $Name) { throw 'Simulated package download failure' }
+  return $env:TEST_NODE
+}
+function Ensure-KimiShell { Write-Host 'MOCK-KIMI-SHELL' }
 function Register-Companion { Record 'register' }
 function Test-AgentConnection {
   param([string]$Backend)
@@ -221,11 +244,14 @@ function Test-AgentConnection {
 try { Invoke-TandixSetup; exit 0 } catch { exit 1 }
 ''')
             available = ready_agents if ready_agents is not None else (('dsh',) if healthy else ())
-            env = {**os.environ, 'TEST_WORK': str(work), 'TEST_ENTRY': str(ROOT / 'scripts/install/windows.ps1'),
-                   'TEST_FAIL_STAGE': stage, 'TEST_AGENT': agent, 'TEST_AGENTS': ','.join(agents),
-                   'TEST_READY_AGENTS': ','.join(available)}
-            result = subprocess.run([shutil.which('powershell.exe'), '-NoProfile', '-ExecutionPolicy', 'Bypass',
-                                     '-File', str(harness)], env=env, text=True, capture_output=True)
+            env = {key: value for key, value in os.environ.items()
+                   if not key.endswith('_AGENT_PATH') and key != 'CODEX_CLI_PATH'}
+            env.update({'TEST_WORK': str(work), 'TEST_ENTRY': str(ROOT / 'scripts/install/windows.ps1'),
+                   'TEST_FAIL_STAGE': stage, 'TEST_AGENT': agent, 'TEST_AGENTS': ','.join(agents or ()),
+                   'TEST_NODE': shutil.which('node'), 'TEST_EXISTING_AGENTS': ','.join(existing_agents),
+                   'TEST_INSTALL_FAIL': failed_install, 'TEST_READY_AGENTS': ','.join(available)})
+            result = subprocess.run([POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                                     '-File', str(harness)], env=env, text=True, capture_output=True, timeout=30)
             report = work / 'install/install-report.json'
             return (result, (work / 'stages').read_text().splitlines(),
                     json.loads(report.read_text(encoding='utf-8-sig')) if report.exists() else None)
@@ -275,6 +301,38 @@ try { Invoke-TandixSetup; exit 0 } catch { exit 1 }
         self.assertEqual(report['selectedAgent'], 'codex')
         self.assertFalse(report['selectedAgentReady'])
 
+    def test_selected_extra_agent_is_installed_without_other_clis(self):
+        packages = {'kimi': '@moonshot-ai/kimi-code', 'qwen': '@qwen-code/qwen-code',
+                    'opencode': 'opencode-ai@1', 'gemini': '@google/gemini-cli'}
+        for agent, package in packages.items():
+            with self.subTest(agent=agent):
+                result, _, report = self.run_case(agent=agent, agents=None, ready_agents=(agent,))
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual([row['backend'] for row in report['agents']], [agent])
+                installs = [line for line in result.stdout.splitlines() if line.startswith('MOCK-INSTALL:')]
+                self.assertEqual(installs, [f'MOCK-INSTALL:{agent}:{package}'])
+                self.assertEqual('MOCK-KIMI-SHELL' in result.stdout, agent == 'kimi')
+
+    def test_existing_cli_is_reused_and_other_missing_extras_are_not_installed(self):
+        result, _, report = self.run_case(agent='qwen', agents=None, ready_agents=('qwen',), existing_agents=('qwen',))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn('MOCK-INSTALL:', result.stdout)
+        self.assertEqual(report['selectedAgent'], 'qwen')
+
+    def test_extra_agent_install_failure_is_reported_without_fallback(self):
+        result, _, report = self.run_case(agent='qwen', agents=('qwen', 'dsh'), ready_agents=('dsh',), failed_install='qwen')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(report['selectedAgentReady'])
+        self.assertEqual(report['agents'][0]['backend'], 'qwen')
+        self.assertIn('Simulated package download failure', report['agents'][0]['message'])
+
+    def test_auto_discovers_extra_agent_without_installing_missing_extras(self):
+        result, _, report = self.run_case(agent='auto', agents=('dsh',), ready_agents=('qwen', 'dsh'), existing_agents=('qwen',))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn('MOCK-INSTALL:', result.stdout)
+        self.assertEqual(report['selectedAgent'], 'qwen')
+        self.assertEqual([row['backend'] for row in report['agents']], ['qwen', 'dsh'])
+
     def test_profile_bundle_list_keeps_array_shape(self):
         with tempfile.TemporaryDirectory() as directory:
             harness = Path(directory) / 'profile.ps1'
@@ -293,7 +351,7 @@ foreach ($json in @('{"dsh":{"profile":{"bundles":[]}}}', '{"dsh":{"profile":{"b
   if ($ProfileManifest.dsh.profile.bundles -contains $LegacyPlugin) { throw 'Legacy bridge remains' }
 }
 ''')
-            result = subprocess.run([shutil.which('powershell.exe'), '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            result = subprocess.run([POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass',
                                      '-File', str(harness)], env={**os.environ, 'TEST_BUILDER': str(ROOT / 'scripts/install/source-windows.ps1')},
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)

@@ -11,7 +11,24 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$script:PromptForAgent = -not $PSBoundParameters.ContainsKey('Agent') -and -not $PSBoundParameters.ContainsKey('Agents')
+$script:ExplicitAgentList = $PSBoundParameters.ContainsKey('Agents')
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
+
+function Select-SetupAgent {
+  $choices = @('auto', 'codex', 'qwen', 'kimi', 'gemini', 'opencode', 'workbuddy', 'dsh', 'cursor')
+  Write-Host 'Choose the account or model service you want to use with Tandix:'
+  Write-Host '  1 Codex       2 Qwen Code       3 Kimi Code       4 Gemini CLI'
+  Write-Host '  5 OpenCode    6 WorkBuddy       7 Model API (dsh) 8 Cursor (already installed)'
+  Write-Host '  0 Automatic (prepare Codex, WorkBuddy and dsh; detect other installed agents)'
+  Write-Host 'The selected CLI and its dependencies will be installed if missing. Account sign-in is still required.'
+  while ($true) {
+    $answer = Read-Host 'Enter a number [0]'
+    if ([string]::IsNullOrWhiteSpace($answer)) { return 'auto' }
+    if ($answer.Trim() -match '^[0-8]$') { return $choices[[int]$answer.Trim()] }
+    Write-Host 'Please enter a number from 0 to 8.'
+  }
+}
 
 function Invoke-Checked {
   param([string]$Command, [string[]]$Arguments)
@@ -157,6 +174,55 @@ function Install-AgentCli {
   return $private
 }
 
+function Find-GitBash {
+  if ($env:KIMI_SHELL_PATH) {
+    if ([IO.Path]::IsPathRooted($env:KIMI_SHELL_PATH) -and (Test-Path -LiteralPath $env:KIMI_SHELL_PATH -PathType Leaf)) { return $env:KIMI_SHELL_PATH }
+    throw 'KIMI_SHELL_PATH must point to an existing bash.exe. Correct it and rerun setup.'
+  }
+  $candidates = @()
+  $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
+  if ($git) {
+    $directory = Split-Path $git.Source
+    $candidates += Join-Path $directory '..\bin\bash.exe'
+    $candidates += Join-Path $directory '..\..\bin\bash.exe'
+  }
+  foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs' }))) {
+    if ($base) { $candidates += Join-Path $base 'Git\bin\bash.exe' }
+  }
+  foreach ($candidate in $candidates) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Resolve-Path -LiteralPath $candidate).ProviderPath }
+  }
+  return $null
+}
+
+function Ensure-KimiShell {
+  $shell = Find-GitBash
+  if (-not $shell) {
+    $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($winget) {
+      Write-Host '[4/7] Installing Git for Windows (required by Kimi Code)...'
+      try { Invoke-Checked $winget.Source @('install', '--id', 'Git.Git', '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements') | Out-Host }
+      catch { Write-Host 'Git for Windows could not be installed automatically.' }
+      $shell = Find-GitBash
+    }
+    if (-not $shell -and -not $NonInteractive) {
+      Start-Process 'https://gitforwindows.org/'
+      Read-Host 'Install Git for Windows from the opened page, then press Enter' | Out-Null
+      $shell = Find-GitBash
+    }
+    if (-not $shell) { throw 'Kimi Code requires Git Bash. Install Git for Windows, or set KIMI_SHELL_PATH to your bash.exe, then rerun setup.' }
+  }
+  $env:KIMI_SHELL_PATH = $shell
+}
+
+function Find-AdditionalAgent {
+  param([string]$Backend, [string]$Root, [string]$Node)
+  $discovery = Join-Path $Root 'scripts\runtime\acp-agents.mjs'
+  $path = & $Node --input-type=module -e "import {pathToFileURL} from 'node:url';const m=await import(pathToFileURL(process.argv[1]));process.stdout.write(m.findAcpAgent(process.argv[2])||'');" $discovery $Backend
+  if ($LASTEXITCODE -ne 0) { throw "$Backend CLI discovery failed. Check its executable override and install.log." }
+  return $path
+}
+
 function Register-Companion {
   param([string]$Root, [string]$Node)
   $hostScript = Join-Path $Root 'scripts\runtime\native-host.mjs'
@@ -197,8 +263,14 @@ function Test-AgentConnection {
   return Get-Content -LiteralPath $ReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 
-function Invoke-TandixSetup {
+function Assert-WindowsSetup {
   if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use scripts/install/macos.sh on macOS.' }
+}
+
+function Invoke-TandixSetup {
+  Assert-WindowsSetup
+  if ($script:PromptForAgent -and -not $NonInteractive) { $Agent = Select-SetupAgent }
+  if ($Agent -ne 'auto' -and -not $script:ExplicitAgentList) { $Agents = @($Agent) }
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   $installHome = if ($InstallHome) { $InstallHome } else { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Tandix' }
   $tools = Join-Path $installHome 'tools'
@@ -208,6 +280,7 @@ function Invoke-TandixSetup {
   $reportPath = Join-Path $installHome 'install-report.json'
   $transcript = $false
   $results = @()
+  $selectedAgent = if ($Agent -eq 'auto') { $null } else { $Agent }
   try {
     try { Start-Transcript -Path $log -Append | Out-Null; $transcript = $true } catch { }
     $node = Ensure-BuildNode $installHome $temporaryDirectory
@@ -253,23 +326,27 @@ function Invoke-TandixSetup {
       } catch { $installFailures['cursor'] = $_.Exception.Message; Write-Host "ATTENTION: Cursor discovery failed: $_" }
     }
     $extraLaunchers = @{}
-    foreach ($backend in @('kimi', 'qwen', 'opencode', 'gemini')) {
+    $packages = [ordered]@{ kimi = '@moonshot-ai/kimi-code'; qwen = '@qwen-code/qwen-code'; opencode = 'opencode-ai@1'; gemini = '@google/gemini-cli' }
+    foreach ($backend in $packages.Keys) {
       try {
-        $discovery = Join-Path $root 'scripts\runtime\acp-agents.mjs'
-        $agentPath = & $node --input-type=module -e "import {pathToFileURL} from 'node:url';const m=await import(pathToFileURL(process.argv[1]));process.stdout.write(m.findAcpAgent(process.argv[2])||'');" $discovery $backend
-        if ($LASTEXITCODE -ne 0 -or -not $agentPath) {
-          if ($requested -contains $backend) { throw "$backend CLI was not found. Install and sign in to its official CLI, then rerun setup." }
-          continue
+        $agentPath = Find-AdditionalAgent $backend $root $node
+        if (-not $agentPath) {
+          if ($requested -notcontains $backend) { continue }
+          if ($backend -eq 'kimi') { Ensure-KimiShell }
+          # V1 has an official Windows npm install path. Reuse an existing V2
+          # CLI, but do not replace it or install V2 via unsupported npm shims.
+          $agentPath = Install-AgentCli $backend $packages[$backend] $node $tools
+        } elseif ($backend -eq 'kimi' -and $requested -contains $backend) {
+          Ensure-KimiShell
         }
         if ($Agent -eq 'auto' -and $requested -notcontains $backend) { $requested += $backend }
         $extraLaunchers[$backend] = $agentPath
         [Environment]::SetEnvironmentVariable(($backend.ToUpperInvariant() + '_AGENT_PATH'), $agentPath, 'Process')
-      } catch { $installFailures[$backend] = $_.Exception.Message; Write-Host "ATTENTION: $backend discovery failed: $_" }
+      } catch { $installFailures[$backend] = $_.Exception.Message; Write-Host "ATTENTION: $backend setup failed: $_" }
     }
     $requested = @($priority | Where-Object { $requested -contains $_ })
     Register-Companion $root $node
     Write-Host '[6/7] Checking the actual native messaging and WebSocket connections...'
-    $selectedAgent = if ($Agent -eq 'auto') { $null } else { $Agent }
     foreach ($backend in $requested) {
       $backendReport = Join-Path $temporaryDirectory "$backend.json"
       if ($installFailures.ContainsKey($backend)) {
@@ -303,7 +380,7 @@ function Invoke-TandixSetup {
     }
     Write-Host "Install log: $log"
   } catch {
-    @{ status = 'failed'; schemaVersion = 1; selectedAgentReady = $false; message = $_.Exception.Message; agents = $results } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+    @{ status = 'failed'; schemaVersion = 1; requestedAgent = $Agent; selectedAgent = $selectedAgent; selectedAgentReady = $false; message = $_.Exception.Message; agents = $results } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath -Encoding UTF8
     Write-Host "FAILED: $($_.Exception.Message)"
     Write-Host "Install log: $log"
     throw
@@ -316,8 +393,9 @@ function Invoke-TandixSetup {
 if ($FunctionsOnly) { return }
 if ($Help) {
   Write-Host 'Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install/windows.ps1 [-Agent auto|codex|cursor|workbuddy|kimi|qwen|opencode|gemini|dsh]'
-  Write-Host 'Default priority: Codex > Cursor > WorkBuddy > Kimi > Qwen > OpenCode > Gemini > dsh. Cursor and additional ACP CLIs must already be installed.'
-  Write-Host 'Automatically prepares Node, private pnpm, Chrome, source, all three agent runtimes and the native companion.'
+  Write-Host 'Without -Agent/-Agents, interactive setup offers an agent selection menu. -Agent qwen prepares only Qwen (plus the Tandix runtime).'
+  Write-Host 'Default automatic priority: Codex > Cursor > WorkBuddy > Kimi > Qwen > OpenCode > Gemini > dsh. Cursor must already be installed.'
+  Write-Host 'Automatically prepares Node, private pnpm, Chrome, source and the selected CLI. Missing Kimi Git Bash is installed using WinGet when available.'
   Write-Host 'Chrome first-time extension loading and account sign-in require your interaction.'
   Write-Host 'Use -NonInteractive -ExtensionId <id> -Agents dsh for an unattended dsh transport check.'
   exit 0

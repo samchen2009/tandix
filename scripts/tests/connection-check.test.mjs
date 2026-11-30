@@ -25,13 +25,15 @@ test('Windows cleanup targets only the owned CLI process tree', () => {
   assert.equal(killed, true)
 })
 
-test('Windows native environment preserves private tools, handles Path casing and saves DSH_HOME', () => {
-  const result = nativeEnvironment({ searchPath: 'C:\\tools;C:\\Windows', dshHome: 'D:\\DSH data' },
+test('Windows native environment preserves private tools and Kimi Git Bash after Chrome restarts', () => {
+  const result = nativeEnvironment({ searchPath: 'C:\\tools;C:\\Windows', dshHome: 'D:\\DSH data', kimiShellPath: 'D:\\Git Bash\\bin\\bash.exe' },
     { env: { Path: 'old', TOKEN: 'kept' }, nodePath: '/node/node.exe', separator: ';' })
   assert.equal(result.PATH, '/node;C:\\tools;C:\\Windows')
   assert.equal(result.Path, undefined)
   assert.equal(result.TOKEN, 'kept')
   assert.equal(result.DSH_HOME, 'D:\\DSH data')
+  assert.equal(result.KIMI_SHELL_PATH, 'D:\\Git Bash\\bin\\bash.exe')
+  assert.equal(nativeEnvironment({}, { env: {} }).KIMI_SHELL_PATH, undefined)
 })
 
 test('connection checker rejects an invalid native response without reporting readiness', { timeout: 5000 }, async t => {

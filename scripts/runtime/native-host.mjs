@@ -163,6 +163,7 @@ async function installCodex() {
   copyFileSync(join(dirname(SOURCE_PATH), 'skills-store.mjs'), join(HOST_DIR, 'skills-store.mjs'))
   writeFileSync(CONFIG_PATH, JSON.stringify({ mode: 'codex-only', runtimePath, workspace,
     acpAgentPaths: acpAgentPaths(),
+    kimiShellPath: process.env.KIMI_SHELL_PATH ?? null,
     codexHome: process.env.CODEX_HOME ?? null,
     searchPath: process.env.PATH ?? '', dshHome: process.env.DSH_HOME ?? null,
     codexPath: findCodex(),
@@ -235,6 +236,7 @@ function install() {
   copyFileSync(join(dirname(SOURCE_PATH), 'skills-store.mjs'), join(HOST_DIR, 'skills-store.mjs'))
   writeFileSync(CONFIG_PATH, JSON.stringify({ cliPath, workspace,
     acpAgentPaths: acpAgentPaths(),
+    kimiShellPath: process.env.KIMI_SHELL_PATH ?? null,
     reuseExternalDsh: false,
     codexHome: process.env.CODEX_HOME ?? null,
     searchPath: process.env.PATH ?? '', dshHome: process.env.DSH_HOME ?? null,
@@ -509,6 +511,7 @@ function runHost() {
     const env = nativeEnvironment(config)
     process.env.PATH = env.PATH
     if (env.DSH_HOME) process.env.DSH_HOME = env.DSH_HOME
+    if (env.KIMI_SHELL_PATH) process.env.KIMI_SHELL_PATH = env.KIMI_SHELL_PATH
     if (typeof config.codexPath === 'string') process.env.CODEX_CLI_PATH = config.codexPath
   } catch { /* ensureBridge will report a missing or invalid configuration. */ }
   let buffer = Buffer.alloc(0)
@@ -552,6 +555,7 @@ export function nativeEnvironment(config, { env = process.env, nodePath = proces
   for (const key of Object.keys(result)) if (key.toLowerCase() === 'path') delete result[key]
   result.PATH = [dirname(nodePath), previous].filter(Boolean).join(separator)
   if (typeof config.dshHome === 'string' && config.dshHome) result.DSH_HOME = config.dshHome
+  if (typeof config.kimiShellPath === 'string' && config.kimiShellPath) result.KIMI_SHELL_PATH = config.kimiShellPath
   return result
 }
 
