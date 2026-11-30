@@ -52,21 +52,19 @@ Rerun the same entry point to update a managed source installation and its nativ
 
 You do **not** need to clone the repository. Complete installer packages include the built Chrome extension, Node, and connection dependencies. No Git, pnpm, or source compilation is required.
 
-Download a complete package for **Mac Apple Silicon**, **Mac Intel**, **Windows x64**, or **Windows ARM64** from [GitHub Releases](https://github.com/samchen2009/tandix/releases). Use an actual release attachment; the repository's **Download ZIP** is source code, not an installer. The first public installer upload is still pending.
+Download a `tandix-codex-*` complete installer for **Mac Apple Silicon**, **Mac Intel**, **Windows x64**, or **Windows ARM64** from [GitHub Releases](https://github.com/samchen2009/tandix/releases/latest). If the Tandix native companion is already set up, `tandix-chrome-dist-*.zip` contains the built extension. Extract it and load the folder containing `manifest.json` in Chrome.
 
 You need **Google Chrome** and a **locally runnable Codex that is already signed in**. These packages use the Codex installation flow.
 
 ### Small installer script
 
-Once published, macOS users can also download `install.sh` from the release attachments and run it from the download directory:
+macOS users can also download `install.sh` from the release attachments and run it from the download directory:
 
 ```bash
 bash ./install.sh
 ```
 
 The script detects Intel or Apple Silicon, downloads and verifies the matching package, and starts its installer. It selects the lite package when compatible Node is already available, otherwise the complete package with bundled Node. Git and pnpm are unnecessary. On Windows, download the release's `install.ps1` and run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` in PowerShell.
-
-This refers to the **generated release bootstrap scripts**. The Windows source wizard above is already available and prepares its dependencies automatically. The first public release bootstrap and prebuilt package upload is still pending.
 
 ### macOS package
 

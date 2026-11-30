@@ -49,21 +49,19 @@ Windows 安装日志和逐项连接报告默认保存在 `%LOCALAPPDATA%\Tandix\
 
 不需要 `git clone`。预构建安装包包含 Chrome 扩展、Node 和连接依赖，不需要 Git、pnpm 或源码编译。
 
-在 [GitHub Releases](https://github.com/samchen2009/tandix/releases) 下载适合电脑的 **完整安装包**：Mac Apple Silicon、Mac Intel、Windows x64 或 Windows ARM64。安装包以 Releases 实际发布的附件为准；仓库的「Download ZIP」是源码，不是预构建安装包。目前公开安装包仍待首次上传。
+在 [GitHub Releases](https://github.com/samchen2009/tandix/releases/latest) 按电脑架构下载 `tandix-codex-*` **完整安装包**，支持 Mac Apple Silicon、Mac Intel、Windows x64 和 Windows ARM64。已配置 Tandix 本机伴随程序的用户可下载 `tandix-chrome-dist-*.zip`，解压后在 Chrome 加载包含 `manifest.json` 的目录。
 
 安装前需要 **Google Chrome**，以及**已安装并登录的本机 Codex**。这些包使用 Codex 安装流程。
 
 ### 小脚本安装入口
 
-发布后，macOS 用户也可以只下载 Releases 附件中的 `install.sh`，在文件所在目录运行：
+macOS 用户也可以只下载 Releases 附件中的 `install.sh`，在文件所在目录运行：
 
 ```bash
 bash ./install.sh
 ```
 
 脚本自动识别 Intel / Apple Silicon，下载并校验对应安装包，再启动安装器。已有兼容 Node 时使用精简包，否则使用自带 Node 的完整包，无需 Git 或 pnpm。Windows 对应下载 Releases 的 `install.ps1`，在 PowerShell 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`。
-
-这里指的是 **Releases 中生成的安装引导脚本**。源码入口与安装包入口不同；上面的 Windows 源码向导已经可用，会自动准备依赖。目前 Releases 中的公开引导脚本及预构建安装包仍待首次发布。
 
 ### macOS 安装包
 
