@@ -1,6 +1,6 @@
 {
   "name": "tandix-codex-client",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "private": true,
   "type": "module",
   "dependencies": {

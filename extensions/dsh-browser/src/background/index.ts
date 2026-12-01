@@ -90,6 +90,9 @@ import type { RecordingEventInput } from '../recording/schema.ts'
 import { SkillToolService } from './skill-tools.ts'
 import { WebApiServer } from './web-api.ts'
 import { WebAccess } from './web-access.ts'
+import { ScheduledSkills, type ScheduledSource } from './scheduled-skills.ts'
+import { chooseScheduledTab, scheduledSkillUrl, SCHEDULED_SKILL_ALARM, type ScheduledSkill, type ScheduledSkillRequest, type ScheduledSkillResult } from '../scheduled-skills.ts'
+import { buildChatSkillPrompt, supportsScheduledSkillInputs } from '../skill/chat-skill.ts'
 import { WebApiError, webRecord } from '../web-api/protocol.ts'
 
 /** User settings persisted in chrome.storage.local. */
@@ -188,14 +191,32 @@ let settingsPersistence = Promise.resolve()
 let caps: BridgeCaps | null = null
 let activeBackend: AgentBackend = 'dsh'
 let webTaskApiVersion: number | undefined
+let scheduledSkillApiVersion: number | undefined
 let bridge: BridgeClient | null = null
 let connectionFailure: string | null = null
 let rpc: ReturnType<typeof createRpc> | null = null
 const panelPorts = new Set<chrome.runtime.Port>()
 let webBridgeLeases = 0
-let webBridgeStart: Promise<void> | undefined
-function hasBridgeConsumers(): boolean { return panelPorts.size > 0 || webBridgeLeases > 0 }
-function webBridgeReady(): boolean { return bridge?.state === 'connected' && bridge.connected }
+let scheduledBridgeLeases = 0
+let agentBridgeStart: Promise<void> | undefined
+function hasBridgeConsumers(): boolean { return panelPorts.size > 0 || webBridgeLeases > 0 || scheduledBridgeLeases > 0 }
+function agentBridgeReady(): boolean { return bridge?.state === 'connected' && bridge.connected }
+async function waitForAgentBridge(): Promise<void> {
+  await settingsReady
+  if (!agentBridgeReady() && !agentBridgeStart) {
+    agentBridgeStart = (async () => {
+      const error = await startBridge()
+      if (error) throw new Error(error)
+      const deadline = Date.now() + 10_000
+      while (!agentBridgeReady() && Date.now() < deadline) {
+        if (connectionFailure) throw new Error(connectionFailure)
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      if (!agentBridgeReady()) throw new Error('Tandix agent connection timed out')
+    })().finally(() => { agentBridgeStart = undefined })
+  }
+  await agentBridgeStart
+}
 const webAccess = new WebAccess((origin) => webApi.revoke(origin))
 const webApi = new WebApiServer({
   allowed: origin => webAccess.allowed(origin),
@@ -204,20 +225,7 @@ const webApi = new WebApiServer({
     webBridgeLeases++
     nativePanelOpened()
     armBridgeKeepalive()
-    await settingsReady
-    if (!webBridgeReady() && !webBridgeStart) {
-      webBridgeStart = (async () => {
-        const error = await startBridge()
-        if (error) throw new Error(error)
-        const deadline = Date.now() + 10_000
-        while (!webBridgeReady() && Date.now() < deadline) {
-          if (connectionFailure) throw new Error(connectionFailure)
-          await new Promise(resolve => setTimeout(resolve, 100))
-        }
-        if (!webBridgeReady()) throw new Error('Tandix agent connection timed out')
-      })().finally(() => { webBridgeStart = undefined })
-    }
-    await webBridgeStart
+    await waitForAgentBridge()
     if (activeBackend === 'codex' && (webTaskApiVersion ?? 0) < 2) {
       throw new WebApiError('unsupported-companion', 'Update the Tandix native companion before using webpage file tasks')
     }
@@ -1329,6 +1337,11 @@ async function authorizeToolCall(
   )) {
     return 'approved'
   }
+  const scheduled = sessionId === undefined ? undefined : scheduledTurns.get(sessionId)
+  if (scheduled !== undefined) {
+    scheduled.approvalRequired = true
+    return 'denied'
+  }
   const result: ApprovalRequestResult = await approvals.request(prompt, signal, windowId, sessionId)
   if (signal.aborted) return 'cancelled'
   if (result.status !== 'decision') return result.status
@@ -1563,6 +1576,12 @@ async function pushBudgetToControlledTab(negotiated: BridgeCaps): Promise<void> 
 /** Route one tool.call frame to the browser or Tandix-owned skill storage. */
 function routeToolCall(call: ToolCall): void {
   if (bridge === null) return
+  const scheduled = call.sessionId === undefined ? undefined : scheduledTurns.get(call.sessionId)
+  if (scheduled !== undefined && !scheduledTools.has(call.name)) {
+    bridge.send({ t: 'tool.result', id: call.id, ok: false,
+      error: { code: 'action-failed', message: 'This scheduled skill is bound to its configured page.' } })
+    return
+  }
   // Web file jobs cannot inherit a panel's global tab, trusted origins or skill access.
   if (webApi.isWebSession(call.sessionId)) {
     bridge.send({ t: 'tool.result', id: call.id, ok: false,
@@ -1650,8 +1669,11 @@ function routeToolCall(call: ToolCall): void {
           (tabId) => tabAffinity.allowsTarget(tabId, call.sessionId),
           commitAction,
         ))
-    : resolveToolTab(call.sessionId).then((target) => {
+    : (scheduled === undefined ? resolveToolTab(call.sessionId) : chrome.tabs.get(scheduled.tabId)).then((target) => {
       if ('ok' in target) return target
+      if (scheduled !== undefined && scheduledSkillUrl(target.url) !== scheduled.job.target.url) {
+        return { ok: false, error: { code: 'content-unavailable', message: 'The scheduled target page has changed.' } } as ToolAnswer
+      }
       return dispatchToolCall(
         call,
         sharePageContent,
@@ -1659,7 +1681,8 @@ function routeToolCall(call: ToolCall): void {
         (prompt) => authorizeToolCall(prompt, controller.signal, target.windowId, call.sessionId, unrestrictedAccess),
         controller.signal,
         target,
-        () => target.id !== undefined && tabAffinity.allowsTarget(target.id, call.sessionId),
+        () => target.id !== undefined && (scheduled === undefined
+          ? tabAffinity.allowsTarget(target.id, call.sessionId) : scheduledTurns.get(call.sessionId!) === scheduled),
         { unrestrictedAccess, commitAction, rollbackActionCommit },
       )
     })
@@ -1793,6 +1816,7 @@ async function startBridge(): Promise<string | undefined> {
     }
     let detectedBackend: AgentBackend = 'dsh'
     let detectedWebTaskApiVersion: number | undefined
+    let detectedScheduledSkillApiVersion: number | undefined
     let verifiedBackend = false
     let identityRead = false
     const identityDeadline = Date.now() + 30_000
@@ -1803,9 +1827,10 @@ async function startBridge(): Promise<string | undefined> {
         target.pathname = BRIDGE_CONFIG_PATH
         const response = await fetch(target, { signal: AbortSignal.timeout(1_500) })
         if (!response.ok) throw new Error('Bridge is starting')
-        const config = await response.json() as { backend?: unknown; webTaskApiVersion?: unknown }
+        const config = await response.json() as { backend?: unknown; webTaskApiVersion?: unknown; scheduledSkillApiVersion?: unknown }
         detectedBackend = agentBackend(config.backend)
         if (typeof config.webTaskApiVersion === 'number') detectedWebTaskApiVersion = config.webTaskApiVersion
+        if (typeof config.scheduledSkillApiVersion === 'number') detectedScheduledSkillApiVersion = config.scheduledSkillApiVersion
         verifiedBackend = config.backend === settings.agentBackend
         identityRead = true
         break
@@ -1830,6 +1855,7 @@ async function startBridge(): Promise<string | undefined> {
     }
     activeBackend = detectedBackend
     webTaskApiVersion = detectedWebTaskApiVersion
+    scheduledSkillApiVersion = detectedScheduledSkillApiVersion
     // 手动填的地址常只有主机部分（如 ws://127.0.0.1:3080）；桥路径是协议
     // 常量，缺省时自动补全，避免连到根路径失败。
     try {
@@ -1850,6 +1876,8 @@ async function startBridge(): Promise<string | undefined> {
           if (state === 'connected') connectionFailure = null
           if (state !== 'connected') {
             webApi.failDisconnected()
+            for (const turn of scheduledTurns.values()) scheduledAttention(turn,
+              'Agent 连接中断，请检查本轮是否已执行。', 'The Agent disconnected. Check whether this run took effect.')
             for (const id of agentApprovalPending) clearAgentApprovalNotification(id)
             cancelAllToolCalls()
             interactionResponses.failAll(responseMessages().disconnected)
@@ -1862,6 +1890,7 @@ async function startBridge(): Promise<string | undefined> {
         onFrame: (frame) => {
           if (bridge !== client) return
           webApi.ingest(frame)
+          if (ingestScheduledTurn(frame)) return
           if (frame.t === 'event') {
             if (frame.frame.method === 'session/event') {
               const payload = frame.frame.payload as { sessionId?: unknown; event?: { type?: unknown } } | undefined
@@ -1909,6 +1938,121 @@ async function startBridge(): Promise<string | undefined> {
   }
 }
 
+type ScheduledOutcome = Pick<ScheduledSkillResult, 'text' | 'status'>
+interface ScheduledTurn {
+  job: ScheduledSkill
+  tabId: number
+  text: string
+  approvalRequired: boolean
+  finish: (result: ScheduledOutcome) => void
+}
+
+const scheduledTurns = new Map<string, ScheduledTurn>()
+const scheduledTools = new Set([
+  'tandix_skill_list', 'tandix_skill_read',
+  'browser_snapshot', 'browser_get_text', 'browser_scroll', 'browser_wait',
+  'browser_click', 'browser_type', 'browser_press', 'browser_pointer',
+])
+
+async function scheduledRpc(method: string, payload: unknown): Promise<unknown> {
+  const envelope = await gatewayRpc(method, payload)
+  if (!webRecord(envelope) || !webRecord(envelope.result)) throw new Error('Invalid Agent reply')
+  if (envelope.result.ok !== true) {
+    const error = envelope.result.error
+    throw new Error(webRecord(error) && typeof error.message === 'string' ? error.message : 'Agent request failed')
+  }
+  return envelope.result.value
+}
+
+function scheduledAttention(turn: ScheduledTurn, zh: string, en: string): void {
+  turn.finish({ status: 'needs-attention', text: turn.job.locale === 'zh' ? zh : en })
+}
+
+function ingestScheduledTurn(frame: ServerFrame): boolean {
+  if (frame.t !== 'event' || !webRecord(frame.frame.payload)) return false
+  const { sessionId, event } = frame.frame.payload
+  const turn = typeof sessionId === 'string' ? scheduledTurns.get(sessionId) : undefined
+  if (turn === undefined) return false
+  if (frame.frame.method === 'agent-approval/requested' || frame.frame.method === 'question/requested') {
+    scheduledAttention(turn, '技能需要授权或补充信息。请打开目标页面手动运行技能。', 'The skill needs approval or more information. Open the target page and run the skill manually.')
+  } else if (frame.frame.method === 'session/event' && webRecord(event) && webRecord(event.data)) {
+    const data = event.data
+    if (event.type === 'assistant/message' && webRecord(data.message) && Array.isArray(data.message.content)) {
+      const text = data.message.content.filter(part => webRecord(part) && part.type === 'text' && typeof part.text === 'string')
+        .map(part => String(part.text)).join('\n')
+      if (text.trim() !== '') turn.text = text
+    }
+    if (event.type === 'turn/end') {
+      const marker = /(?:^|\n)TANDIX_RESULT: (completed|no-update|failed|needs-attention)\s*$/u.exec(turn.text)
+      if (turn.approvalRequired) {
+        scheduledAttention(turn, '网页操作需要授权。请打开目标页面手动运行技能。', 'A browser operation requires approval. Open the target page and run the skill manually.')
+      } else if (data.status !== 'completed') {
+        turn.finish({ status: 'failed', text: typeof data.error === 'string' ? data.error : turn.text || 'Agent turn did not complete.' })
+      } else if (marker === null) {
+        turn.finish({ status: 'needs-attention', text: turn.text || (turn.job.locale === 'zh' ? '技能未返回可核实的结果。' : 'The skill returned no verifiable outcome.') })
+      } else {
+        const status = marker[1] as ScheduledOutcome['status']
+        turn.finish({ status, text: turn.text.slice(0, marker.index).trim() })
+      }
+    }
+  }
+  return true
+}
+
+async function executeScheduledSkill(job: ScheduledSkill, source: ScheduledSource): Promise<ScheduledOutcome> {
+  const zh = job.locale === 'zh'
+  const skill = source.kind === 'browser' ? source.skill : undefined
+  if (skill !== undefined && skill.allowedOrigins.length > 0 && !skill.allowedOrigins.includes(new URL(job.target.url).origin)) {
+    return { status: 'needs-attention', text: zh ? '目标网页已超出技能的允许范围。' : 'The page is outside the allowed sites for this skill.' }
+  }
+  if (skill !== undefined && !supportsScheduledSkillInputs(skill)) {
+    return { status: 'needs-attention', text: zh ? '技能需要手动填写输入。' : 'The skill needs manually supplied inputs.' }
+  }
+  const tab = chooseScheduledTab(await chrome.tabs.query({}), job.target.url, job.target.tabId)
+  const tabId = tab?.id
+  if (tabId === undefined || tab?.discarded || (tab as (chrome.tabs.Tab & { frozen?: boolean }) | undefined)?.frozen) return { status: 'needs-attention', text: zh ? '目标网页未打开或已暂停。请打开网页后等待下一次运行。' : 'The target page is closed or suspended. Open it for the next run.' }
+
+  scheduledBridgeLeases++
+  nativePanelOpened()
+  armBridgeKeepalive()
+  let sessionId: string | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await waitForAgentBridge()
+    if (activeBackend !== 'codex') throw new Error(zh ? '这版定时任务需要连接 Codex。' : 'This version of scheduled tasks requires Codex.')
+    if ((scheduledSkillApiVersion ?? 0) < 1) {
+      throw new Error(zh ? '请更新 Tandix 本机伴随程序后再运行。' : 'Update the Tandix native companion before running scheduled tasks.')
+    }
+    const created = await scheduledRpc('session.create', { scheduled: true })
+    if (!webRecord(created) || typeof created.sessionId !== 'string' || created.scheduled !== true) {
+      throw new Error(zh ? 'Agent 未创建定时任务会话。' : 'The Agent did not create a scheduled session.')
+    }
+    const id = created.sessionId
+    sessionId = id
+    const done = new Promise<ScheduledOutcome>(finish => {
+      scheduledTurns.set(id, { job, tabId, text: '', approvalRequired: false, finish })
+      timer = setTimeout(() => finish({ status: 'needs-attention', text: zh ? '运行超时，请检查目标网页。' : 'The run timed out. Check the target page.' }), 180_000)
+    })
+    const task = source.kind === 'browser' ? buildChatSkillPrompt(source.skill, {}, job.locale)
+      : `Complete this scheduled user task. Reply in ${zh ? 'Chinese' : 'English'}.\n\n${source.kind === 'managed' ? source.skill.instructions : source.instructions}`
+    const additions = source.kind !== 'prompt' && job.instructions
+      ? `\n\nApply these user instructions for this scheduled task:\n${job.instructions}` : ''
+    const prompt = task + additions + '\n\nThis is a scheduled run bound to the configured page. Keep that tab in the background and do not switch tabs or navigate away. If approval or clarification is needed, report it instead of asking interactively. Put the outcome on the final line exactly as TANDIX_RESULT: completed, TANDIX_RESULT: no-update, TANDIX_RESULT: failed, or TANDIX_RESULT: needs-attention. Use no-update only if you checked and found no reportable changes. Summarize any output above that line.'
+    const submitted = scheduledRpc('session.prompt', { sessionId: id, mode: 'queue', content: [{ type: 'text', text: prompt }] })
+    return await Promise.race([done, submitted.then(() => done)])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (sessionId !== undefined) {
+      await scheduledRpc('session.scheduledRelease', { sessionId }).catch(() => {})
+      scheduledTurns.delete(sessionId)
+    }
+    scheduledBridgeLeases--
+    scheduleBridgeIdle()
+  }
+}
+
+const scheduledSkills = import.meta.env.EXT_TARGET === 'firefox' ? undefined : new ScheduledSkills(executeScheduledSkill)
+
 /** Gateway RPC with a helpful error when the bridge is down. */
 async function gatewayRpc(method: string, payload: unknown): Promise<unknown> {
   if (rpc === null || bridge === null || !bridge.connected) {
@@ -1919,13 +2063,46 @@ async function gatewayRpc(method: string, payload: unknown): Promise<unknown> {
   return rpc.request(method, payload)
 }
 
+/** Chrome tab-specific side panels identify their owning browser tab in the panel URL. */
+function panelOwnerTabId(url: string): number | undefined {
+  const rawTabId = new URL(url).searchParams.get('tandixTab')
+  if (rawTabId === null || !/^\d+$/u.test(rawTabId)) return undefined
+  const id = Number(rawTabId)
+  return Number.isSafeInteger(id) ? id : undefined
+}
+
 // ---- Content script messages ----
 
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (typeof message !== 'object' || message === null) return
   if (sender.id !== chrome.runtime.id) return
-  if (sender.tab?.id === undefined) return
   const type = (message as { type?: unknown }).type
+  if (type === 'tandix.schedule') {
+    const panelUrl = chrome.runtime.getURL(TAB_PANEL_PATH)
+    const senderUrl = sender.url
+    if (senderUrl === undefined || (senderUrl !== panelUrl && !senderUrl.startsWith(panelUrl + '?')) || scheduledSkills === undefined) return
+    if (!webRecord(message) || typeof message.command !== 'string'
+      || !['create', 'create-from-chat', 'edit', 'toggle', 'read', 'remove'].includes(message.command)) return
+    if (message.command === 'create' && typeof message.skillId !== 'string') return
+    if (message.command === 'create-from-chat' && (validSessionId(message.sessionId) === undefined
+      || typeof message.prompt !== 'string' || message.prompt.length > 12500
+      || typeof message.afterRows !== 'number' || !Number.isSafeInteger(message.afterRows) || message.afterRows < 0)) return
+    if (message.command === 'edit' && (typeof message.id !== 'string'
+      || typeof message.minutes !== 'number' || typeof message.instructions !== 'string')) return
+    if (message.command === 'toggle' && typeof message.enabled !== 'boolean') return
+    const request = message as ScheduledSkillRequest
+    if (request.command === 'create' || request.command === 'create-from-chat') {
+      const { tabId, windowId } = request
+      request.tabId = panelOwnerTabId(senderUrl) ?? (tabId !== undefined && Number.isSafeInteger(tabId) && tabId >= 0 ? tabId : undefined)
+      if (windowId === undefined || !Number.isSafeInteger(windowId) || windowId < 0) request.windowId = undefined
+    }
+    void scheduledSkills.request(request).then(
+      () => sendResponse({ ok: true }),
+      (error: unknown) => sendResponse({ ok: false, message: error instanceof Error ? error.message : String(error) }),
+    )
+    return true
+  }
+  if (sender.tab?.id === undefined) return
   if (type === 'DSH_CONTENT_READY') {
     // navigation.ts also listens for this frame-ready announcement; only this
     // listener answers it, telling a fresh document whether to watch
@@ -1961,8 +2138,8 @@ chrome.runtime.onConnect.addListener((port) => {
     const senderUrl = new URL(port.sender?.url ?? '')
     const panelUrl = new URL(chrome.runtime.getURL(TAB_PANEL_PATH))
     if (senderUrl.origin === panelUrl.origin && senderUrl.pathname === panelUrl.pathname) {
-      const rawTabId = senderUrl.searchParams.get('tandixTab')
-      if (rawTabId !== null && /^\d+$/.test(rawTabId)) panelTabs.set(port, Number(rawTabId))
+      const ownedTabId = panelOwnerTabId(senderUrl.href)
+      if (ownedTabId !== undefined) panelTabs.set(port, ownedTabId)
     }
   } catch { /* Firefox and older global panels have no tab-specific URL. */ }
   const wasIdle = panelPorts.size === 0
@@ -2459,6 +2636,16 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
   if (hasPanelForTab(tabId, tab.windowId)) void recordingService?.observeTabUpdate(tabId, changeInfo, tab)
   void affinityReady.then(() => {
+    const summary = summarizeTab(tab)
+    if (summary !== null) {
+      for (const port of panelPorts) {
+        if (panelTabs.get(port) !== tabId) continue
+        const previous = panelOwnedTabs.get(port)
+        if (previous?.url === summary.url && previous.title === summary.title) continue
+        panelOwnedTabs.set(port, summary)
+        sendTabAffinity(port)
+      }
+    }
     if (pageSessionContexts.observeTab(tab)) {
       broadcastTabAffinity()
       if (tabAffinity.snapshot().active?.tabId === tabId) {
@@ -2467,7 +2654,6 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       }
     }
     if (!tabAffinity.tracks(tabId)) return
-    const summary = summarizeTab(tab)
     if (summary !== null && tabAffinity.snapshot().active?.tabId === tabId
       && tabAffinity.snapshot().status === 'handoff' && import.meta.env.EXT_TARGET === 'firefox' && settings.autoFollowTabs) {
       observeActiveSummary(summary)
@@ -2598,6 +2784,10 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 // ---- Keepalive ----
 
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name.startsWith(SCHEDULED_SKILL_ALARM)) {
+    void scheduledSkills?.tick(alarm.name.slice(SCHEDULED_SKILL_ALARM.length), alarm.periodInMinutes).catch(error => console.error('Scheduled skill failed', error))
+    return
+  }
   if (alarm.name !== BRIDGE_KEEPALIVE_ALARM) return
   if (!hasBridgeConsumers()) {
     if (bridge === null || bridge.state !== 'connected') disarmBridgeKeepalive()

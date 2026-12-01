@@ -87,6 +87,9 @@ import {
   type SessionPickerEntry,
 } from './sessions.ts'
 import { RunSkillsPanel } from './ChatSkillPanels.tsx'
+import { ScheduledSkillsPanel, sendScheduledSkillRequest } from './ScheduledSkillsPanel.tsx'
+import { loadScheduledSkills, parseScheduledSkillCommand, scheduledSkillUrl, SCHEDULED_CHAT_KEY, SCHEDULED_SKILLS_KEY,
+  type ScheduledChatReceipt, type ScheduledSkill } from '../scheduled-skills.ts'
 import {
   buildChatSkillPrompt,
   buildExtractSkillPrompt,
@@ -751,9 +754,13 @@ export function App(): React.JSX.Element {
     document.title = copy.documentTitle
   }, [locale, copy.documentTitle])
   const [api] = useState<PanelApi>(() => connectPanel())
-  const [workspaceMode, setWorkspaceMode] = useState<'chat' | 'run'>('chat')
+  const [workspaceMode, setWorkspaceMode] = useState<'chat' | 'run' | 'scheduled'>('chat')
+  const [scheduledJobs, setScheduledJobs] = useState<ScheduledSkill[]>([])
+  const [scheduledReceipts, setScheduledReceipts] = useState<ScheduledChatReceipt[]>([])
+  const scheduledAvailable = import.meta.env.EXT_TARGET !== 'firefox'
+  const hasUnreadRuns = scheduledJobs.some(job => job.results.some(result => result.unread))
   const [skills, setSkills] = useState<ChatSkill[]>([])
-  const [managedSkillCount, setManagedSkillCount] = useState(0)
+  const [managedSkills, setManagedSkills] = useState<ManagedSkill[]>([])
   const [proposedSkill, setProposedSkill] = useState<ChatSkillDraft | null>(null)
   const [skillQuestionAnswers, setSkillQuestionAnswers] = useState<Record<number, string>>({})
   const [skillExtracting, setSkillExtracting] = useState(false)
@@ -871,13 +878,25 @@ export function App(): React.JSX.Element {
       })
     }
     const refreshManagedSkillCount = (): void => {
-      void loadManagedSkills().then((items) => setManagedSkillCount(items.length)).catch(() => {})
+      void loadManagedSkills().then(setManagedSkills).catch(() => {})
     }
     refreshSkills()
     refreshManagedSkillCount()
+    if (scheduledAvailable) {
+      void loadScheduledSkills().then(setScheduledJobs).catch(() => {})
+      void chrome.storage.local.get(SCHEDULED_CHAT_KEY).then(stored => {
+        setScheduledReceipts(stored[SCHEDULED_CHAT_KEY] ?? [])
+      }).catch(() => {})
+    }
     const onStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, areaName: string): void => {
       if (areaName === 'local' && changes[CHAT_SKILLS_STORAGE_KEY] !== undefined) refreshSkills()
       if (areaName === 'local' && changes[MANAGED_SKILLS_STORAGE_KEY] !== undefined) refreshManagedSkillCount()
+      if (areaName === 'local' && changes[SCHEDULED_SKILLS_KEY] !== undefined) {
+        setScheduledJobs(changes[SCHEDULED_SKILLS_KEY].newValue ?? [])
+      }
+      if (areaName === 'local' && changes[SCHEDULED_CHAT_KEY] !== undefined) {
+        setScheduledReceipts(changes[SCHEDULED_CHAT_KEY].newValue ?? [])
+      }
     }
     chrome.storage.onChanged?.addListener(onStorageChanged)
     return () => { chrome.storage.onChanged?.removeListener(onStorageChanged) }
@@ -1111,7 +1130,7 @@ export function App(): React.JSX.Element {
   // Auto-scroll to the newest row.
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight })
-  }, [rows, streamRow, working])
+  }, [rows, scheduledReceipts, streamRow, working])
 
   function applyImageProjection(sessionId: string, seq: number, value: unknown): void {
     if (sessionRef.current !== sessionId || !Number.isSafeInteger(seq)) return
@@ -1300,7 +1319,7 @@ export function App(): React.JSX.Element {
           }
           if (stored.some((skill) => skill.sourceSessionId === saveRequest.sessionId
             && skill.updatedAt >= saveRequest.sentAt)) {
-            setManagedSkillCount(stored.length)
+            setManagedSkills(stored)
             pendingManagedSkillSaveRef.current = null
             managedSkillDraftRef.current = null
             setWorkspaceMode('run')
@@ -1709,7 +1728,12 @@ export function App(): React.JSX.Element {
   /** Filter the raw catalog for the manual history picker. */
   async function loadVisibleSessions(): Promise<SessionPickerEntry[]> {
     const { items, archived } = await loadSessionCatalog()
-    return resumableSessions(items).filter((entry) => !archived.has(entry.sessionId))
+    const withScheduleHistory = items.map(entry => {
+      if (!entry.blank) return entry
+      const receipt = scheduledReceipts.find(item => item.sessionId === entry.sessionId)
+      return receipt === undefined ? entry : { ...entry, blank: false, contentTitle: receipt.prompt.trim().slice(0, 80) }
+    })
+    return resumableSessions(withScheduleHistory).filter((entry) => !archived.has(entry.sessionId))
   }
 
   /** Backfill untitled rows from user messages without blocking the sorted list. */
@@ -2008,7 +2032,33 @@ export function App(): React.JSX.Element {
     const submittedFiles = textOverride === undefined ? draftFiles : []
     // A quick-start prompt asks about the whole page, not about a quote.
     const submittedSelection = textOverride === undefined ? selection : null
+    const schedule = scheduledAvailable && textOverride === undefined && submittedImages.length === 0
+      && submittedFiles.length === 0 && submittedSelection === null && resendImages.length === 0
+      ? parseScheduledSkillCommand(text)
+      : null
     const id = sessionRef.current
+    if (schedule !== null && id !== null) {
+      if (sendingRef.current || sessionChangingRef.current || busy) return false
+      const tab = tabAffinity?.active
+      const original = input
+      sendingRef.current = true
+      setBusy(true)
+      setError(null)
+      try {
+        await sendScheduledSkillRequest({
+          type: 'tandix.schedule', command: 'create-from-chat', sessionId: id, afterRows: rows.length,
+          prompt: original, tabId: tab?.tabId, locale,
+        })
+        if (sessionRef.current === id) setDraft(current => current.text === original ? emptyComposerDraft() : current)
+        return true
+      } catch (cause) {
+        if (sessionRef.current === id) setError(cause instanceof Error ? cause.message : String(cause))
+        return false
+      } finally {
+        sendingRef.current = false
+        setBusy(false)
+      }
+    }
     // busy state 是异步的：连续回车可能都通过 state 检查——用 ref 同步锁。
     if ((text === '' && submittedImages.length === 0 && resendImages.length === 0 && submittedFiles.length === 0 && submittedSelection === null)
       || busy || stoppingRef.current || goalDrafting || addingImagesRef.current || sendingRef.current || sessionChangingRef.current || id === null) return false
@@ -2886,6 +2936,18 @@ export function App(): React.JSX.Element {
     )
   }
 
+  const activeScheduleTab = tabAffinity?.active
+  const activeScheduleUrl = scheduledSkillUrl(activeScheduleTab?.url)
+  const conversationRows = rows.map(row => ({ row, key: String(row.seq), local: false }))
+  let receiptRows = 0
+  for (const receipt of scheduledReceipts) {
+    if (receipt.sessionId !== sessionRef.current) continue
+    conversationRows.splice(Math.min(receipt.afterRows, rows.length) + receiptRows, 0,
+      { row: { kind: 'user', seq: -1, text: receipt.prompt }, key: `schedule-user-${receipt.id}`, local: true },
+      { row: { kind: 'assistant', seq: -1, text: receipt.result }, key: `schedule-result-${receipt.id}`, local: true },
+    )
+    receiptRows += 2
+  }
   return (
     <><div className="app">
       <header className="topbar">
@@ -2903,10 +2965,21 @@ export function App(): React.JSX.Element {
             {mode === 'chat' ? (locale === 'zh' ? '对话' : 'Chat') : <span className="skills-tab-label">
               <span>{locale === 'zh' ? '技能' : 'Skills'}</span>
               <sup className="skills-tab-count" aria-label={locale === 'zh'
-                ? `${skills.length + managedSkillCount} 个技能` : `${skills.length + managedSkillCount} skills`}>{skills.length + managedSkillCount}</sup>
+                ? `${skills.length + managedSkills.length} 个技能` : `${skills.length + managedSkills.length} skills`}>{skills.length + managedSkills.length}</sup>
             </span>}
           </button>
         ))}
+        {scheduledAvailable && <button type="button" aria-current={workspaceMode === 'scheduled' ? 'page' : undefined}
+          onClick={() => setWorkspaceMode('scheduled')}>
+          <span className="skills-tab-label">
+            <span>{locale === 'zh' ? '定时' : 'Schedule'}</span>
+            <span className="schedule-tab-count">
+              <sup className="skills-tab-count" aria-label={locale === 'zh'
+                ? `${scheduledJobs.length} 个定时任务` : `${scheduledJobs.length} scheduled tasks`}>{scheduledJobs.length}</sup>
+              {hasUnreadRuns && <span className="schedule-unread" role="img" aria-label={locale === 'zh' ? '有未读结果' : 'Unread results'} />}
+            </span>
+          </span>
+        </button>}
       </nav>
         <div className="topbar-actions">
           <button className="icon-button new-session-trigger" disabled={state !== 'connected' || sessionSwitchBlocked}
@@ -3060,7 +3133,7 @@ export function App(): React.JSX.Element {
         </section>
       )}
       <div className="messages" ref={scrollRef}>
-        {rows.length === 0 && streamRow === null && !working && (
+        {conversationRows.length === 0 && streamRow === null && !working && (
           <div className="empty">
             <span className="empty-logo"><img src={brandIconUrl} alt="" /></span>
             <div>
@@ -3073,12 +3146,12 @@ export function App(): React.JSX.Element {
             </button>
           </div>
         )}
-        {rows.map((row) => row.kind === 'assistant' && assistantDisplayText(row.text) === '' ? null : (
-          <div key={row.seq} className={`row ${row.kind}`}>
+        {conversationRows.map(({ row, key, local }) => row.kind === 'assistant' && assistantDisplayText(row.text) === '' ? null : (
+          <div key={key} className={`row ${row.kind}`}>
             {row.kind === 'assistant' && <span className="assistant-avatar"><img src={brandIconUrl} alt={copy.app.assistant} /></span>}
             {row.kind === 'tool'
               ? <ToolActivity row={row} copy={copy} />
-              : row.kind === 'user' ? <EditableUserMessage key={`${sessionRef.current}:${row.seq}`}
+              : row.kind === 'user' && !local ? <EditableUserMessage key={`${sessionRef.current}:${row.seq}`}
                   text={splitSelectionMessage(row.text)?.message ?? row.text}
                   hasAttachments={(row.images?.length ?? 0) > 0 || splitSelectionMessage(row.text) !== null}
                   disabled={!sessionReady || busy || working || stopping || configurationBusy || goalDrafting || addingImages}
@@ -3288,6 +3361,14 @@ export function App(): React.JSX.Element {
         <div className="composer-caption">{copy.app.composerHelp}</div>
       </footer>
       </>}
+      {workspaceMode === 'scheduled' && <ScheduledSkillsPanel jobs={scheduledJobs}
+        skills={[
+          ...managedSkills.map(skill => ({ id: skill.id, name: skill.name, kind: 'managed' as const })),
+          ...skills.map(skill => ({ id: skill.id, name: skill.name, kind: 'browser' as const })),
+        ]}
+        target={activeScheduleTab == null ? null
+          : { url: activeScheduleUrl ?? '', title: activeScheduleTab.title, tabId: activeScheduleTab.tabId }}
+        locale={locale} />}
       {workspaceMode === 'run' && <RunSkillsPanel skills={skills} locale={locale} canRun={sessionReady && !busy && !working}
         onUseManagedSkill={(skill: ManagedSkill) => {
           setDraft((current) => ({ ...current, text: `${current.text.trimEnd()}\n${locale === 'zh'

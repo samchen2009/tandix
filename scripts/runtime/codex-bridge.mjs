@@ -99,6 +99,7 @@ export class CodexBridge {
     this.closed = false
     this.loaded = new Set()
     this.webTaskDirectories = new Map()
+    this.scheduledSessions = new Map()
     this.turnHistoryUnsupported = false
     this.sessionTitleCache = new Map()
     this.webTasks = new WebTaskStore({ directory: webTaskDirectory,
@@ -141,7 +142,7 @@ export class CodexBridge {
     this.proc.on('exit', () => this.failAll(new Error('Codex app-server exited')))
     createInterface({ input: this.proc.stdout }).on('line', line => this.receiveCodex(line))
     await this.call('initialize', {
-      clientInfo: { name: 'tandix', title: 'Tandix', version: '0.2.9' },
+      clientInfo: { name: 'tandix', title: 'Tandix', version: '0.2.10' },
     }, 8_000)
     this.writeCodex({ method: 'initialized', params: {} })
     const auth = await this.call('account/read', { refreshToken: false }, 8_000)
@@ -211,7 +212,7 @@ export class CodexBridge {
       if (owner === sessionId) this.toolRoutes.delete(token)
     }
     this.toolRoutes.set(routeToken, sessionId)
-    writeFileSync(this.toolRoutesPath, JSON.stringify(Object.fromEntries(this.toolRoutes)), { mode: 0o600 })
+    writeFileSync(this.toolRoutesPath, JSON.stringify(Object.fromEntries([...this.toolRoutes].filter(([, id]) => !this.scheduledSessions.has(id)))), { mode: 0o600 })
   }
 
   /** This checks MCP tools only; it does not register a CUA Browser Provider. */
@@ -770,7 +771,12 @@ export class CodexBridge {
     })
     socket.on('close', () => {
       clearTimeout(helloTimer)
-      if (this.browser === socket) this.browser = null
+      if (this.browser === socket) {
+        this.browser = null
+        for (const sessionId of this.scheduledSessions.keys()) {
+          void this.rpc('session.scheduledRelease', { sessionId }).catch(() => {})
+        }
+      }
       for (const [id, entry] of this.toolPending) {
         clearTimeout(entry.timer)
         entry.reject(new Error('Tandix browser disconnected'))
@@ -784,7 +790,7 @@ export class CodexBridge {
   async handleHttp(req, res) {
     if (req.method === 'GET' && req.url === '/ext/bridge-config') {
       res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
-      res.end(JSON.stringify({ wsUrl: this.wsUrl, backend: 'codex', webTaskApiVersion: 2 }))
+      res.end(JSON.stringify({ wsUrl: this.wsUrl, backend: 'codex', webTaskApiVersion: 2, scheduledSkillApiVersion: 1 }))
       return
     }
     const routeToken = /^\/tool\/([a-f0-9]{32})$/.exec(req.url ?? '')?.[1]
@@ -999,9 +1005,11 @@ export class CodexBridge {
           // Durable web tasks remain separate from the panel's saved sessions.
           return { sessionId }
         }
+        const scheduled = payload?.scheduled === true
         const routeToken = randomBytes(16).toString('hex')
         const result = await this.call('thread/start', {
           cwd: this.ensureWorkspaceDirectory(),
+          ...(scheduled ? { ephemeral: true } : {}),
           ...this.sandboxOptions(),
           approvalPolicy: 'on-request',
           serviceName: 'tandix',
@@ -1013,9 +1021,15 @@ export class CodexBridge {
         this.sessionConfigurations.set(sessionId, result)
         await this.verifyBrowserMcpTools(sessionId)
         this.sessions.add(sessionId)
-        this.rememberToolRoute(routeToken, sessionId)
         this.loaded.add(sessionId)
-        writeFileSync(this.sessionsPath, JSON.stringify([...this.sessions].filter(id => !this.webTaskDirectories.has(id))), { mode: 0o600 })
+        if (scheduled) {
+          this.scheduledSessions.set(sessionId, routeToken)
+          this.toolRoutes.set(routeToken, sessionId)
+          return { sessionId, scheduled: true }
+        }
+        this.rememberToolRoute(routeToken, sessionId)
+        writeFileSync(this.sessionsPath, JSON.stringify([...this.sessions].filter(id => !this.webTaskDirectories.has(id)
+          && !this.scheduledSessions.has(id))), { mode: 0o600 })
         void this.groupSession(sessionId)
         return { sessionId }
       }
@@ -1071,12 +1085,29 @@ export class CodexBridge {
           ...(webDirectory ? { sandboxPolicy: { type: 'workspaceWrite', writableRoots: [webDirectory],
             networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true } }
             : this.sandboxDirectory === '' ? {} : this.sandboxOptions()) })
-        await this.nameSession(sessionId, titleFromCodexTurns([{ items: [{ type: 'userMessage', content: input }] }]))
+        if (!this.scheduledSessions.has(sessionId)) await this.nameSession(sessionId, titleFromCodexTurns([{ items: [{ type: 'userMessage', content: input }] }]))
         return result
+      }
+      case 'session.scheduledRelease': {
+        const id = payload?.sessionId
+        const route = this.scheduledSessions.get(id)
+        if (route === undefined) return { released: false }
+        try { await this.rpc('session.cancel', payload) }
+        finally {
+          this.scheduledSessions.delete(id)
+          this.toolRoutes.delete(route)
+          this.sessions.delete(id)
+          this.loaded.delete(id)
+          this.sessionConfigurations.delete(id)
+          this.turns.delete(id)
+          this.streams.delete(id)
+          this.liveEvents.delete(id)
+        }
+        return { released: true }
       }
       case 'session.cancel': {
         const sessionId = payload?.sessionId
-        if (this.webTaskDirectories.has(sessionId)) {
+        if (this.webTaskDirectories.has(sessionId) || this.scheduledSessions.has(sessionId)) {
           for (const [id, pending] of this.agentQuestions) if (pending.params.threadId === sessionId) this.settleAgentQuestion(id, { ok: false })
           for (const [id, pending] of this.agentApprovals) if (pending.params.threadId === sessionId) this.settleAgentApproval(id, 'decline')
         }
@@ -1119,7 +1150,7 @@ export class CodexBridge {
       }
       case 'session.list': {
         const items = []
-        const sessions = [...this.sessions].filter(id => !this.webTaskDirectories.has(id))
+        const sessions = [...this.sessions].filter(id => !this.webTaskDirectories.has(id) && !this.scheduledSessions.has(id))
         let next = 0
         const worker = async () => {
           while (next < sessions.length) {

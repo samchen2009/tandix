@@ -337,3 +337,29 @@ test('Codex saves a pasted video inside the sandbox workspace with a safe name',
   assert.match(saved.path, /^\/tmp\/tandix-test-workspace\/workspace\/attachments\/[0-9a-f-]+\/clip\.mp4$/u)
   assert.deepEqual(readFileSync(saved.path), Buffer.from([1, 2, 3]))
 })
+
+test('scheduled runs use temporary Codex sessions and release their browser routes', async () => {
+  const hostDir = mkdtempSync(join(tmpdir(), 'tandix-scheduled-'))
+  try {
+    const bridge = new CodexBridge({ ...options, hostDir, workspace: hostDir, nodePath: process.execPath, runtimePath: process.execPath })
+    const calls = []
+    bridge.call = async (method, params) => {
+      calls.push({ method, params })
+      if (method === 'thread/start') return { thread: { id: 'scheduled-thread' } }
+      return {}
+    }
+    bridge.verifyBrowserMcpTools = async () => {}
+    const result = await bridge.rpc('session.create', { scheduled: true })
+    assert.deepEqual(result, { sessionId: 'scheduled-thread', scheduled: true })
+    assert.equal(calls[0].params.ephemeral, true)
+    assert.equal(bridge.toolRoutes.size > 0, true)
+    assert.deepEqual(await bridge.rpc('session.list', {}), { items: [] })
+    bridge.turns.set(result.sessionId, 'scheduled-turn')
+    await bridge.rpc('session.scheduledRelease', { sessionId: result.sessionId })
+    assert.deepEqual(calls.at(-1), { method: 'turn/interrupt', params: { threadId: result.sessionId, turnId: 'scheduled-turn' } })
+    assert.equal(bridge.sessions.has(result.sessionId), false)
+    assert.equal([...bridge.toolRoutes.values()].includes(result.sessionId), false)
+  } finally {
+    rmSync(hostDir, { recursive: true, force: true })
+  }
+})

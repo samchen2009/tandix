@@ -232,3 +232,46 @@
 .model-settings-panel p { font-size: 12px; line-height: 1.7; color: var(--muted); }
 .model-settings-panel .model-save-success { margin: 0; color: var(--accent-ink); }
 .model-settings-panel .model-save-error { color: var(--danger); }
+
+.schedule-unread {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #c83a4c;
+}
+.schedule-tab-count { position: relative; display: inline-flex; }
+.schedule-tab-count .schedule-unread { position: absolute; top: -2px; right: -4px; }
+.scheduled-actions, .scheduled-target, .scheduled-row-status { display: flex; align-items: center; gap: 8px; }
+.scheduled-history h3 { margin: 0; }
+.scheduled-form label { display: grid; gap: 5px; font-weight: 600; }
+.scheduled-form input, .scheduled-form select, .scheduled-form textarea {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+.scheduled-form textarea { resize: vertical; }
+.scheduled-edit { padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--canvas); }
+.scheduled-target { min-width: 0; color: var(--muted); flex-wrap: wrap; }
+.scheduled-target > span { overflow-wrap: anywhere; }
+.scheduled-history { display: grid; gap: 8px; }
+.scheduled-history button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.scheduled-result { display: grid; gap: 7px; padding: 12px; border-radius: 8px; background: var(--canvas); }
+.scheduled-result-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.scheduled-history button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  text-align: left;
+}

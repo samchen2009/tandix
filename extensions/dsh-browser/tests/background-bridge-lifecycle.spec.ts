@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SCHEDULED_SKILL_ALARM, SCHEDULED_SKILLS_KEY } from '../src/scheduled-skills.ts'
 
 class FakeWebSocket extends EventTarget {
   static readonly CONNECTING = 0
@@ -73,9 +74,11 @@ function mockChrome(options: {
   const onAlarm = chromeEvent<[chrome.alarms.Alarm]>()
   const alarms = {
     create: vi.fn(),
+    get: vi.fn(),
     clear: vi.fn(async () => true),
     onAlarm,
   }
+  const onMessage = chromeEvent<[unknown, chrome.runtime.MessageSender, (response: unknown) => void]>()
   vi.stubGlobal('chrome', {
     alarms,
     notifications: {
@@ -88,7 +91,7 @@ function mockChrome(options: {
       getURL: (path: string) => `chrome-extension://test/${path}`,
       onConnect,
       onConnectExternal,
-      onMessage: chromeEvent<[unknown, chrome.runtime.MessageSender, (response: unknown) => void]>(),
+      onMessage,
     },
     sidePanel: {
       open: vi.fn(async () => {}),
@@ -134,7 +137,7 @@ function mockChrome(options: {
       onRemoved: chromeEvent<[number]>(),
     },
   } as unknown as typeof chrome)
-  return { alarms, onConnect, onConnectExternal, tabs: chrome.tabs }
+  return { alarms, onConnect, onConnectExternal, onMessage, tabs: chrome.tabs }
 }
 
 afterEach(() => {
@@ -144,6 +147,81 @@ afterEach(() => {
 })
 
 describe('background bridge lifecycle', () => {
+  it('collects an unread scheduled result for a background tab without a side panel', async () => {
+    const room = 'https://example.com/room'
+    const stored: Record<string, unknown> = {
+      dshSettings: { bridgeUrl: 'wss://bridge.example/ext/bridge' },
+      'tandix.chat-skills.v1': [{
+        schemaVersion: 'tandix.agent-skill/v1', version: 1, id: 'summary', name: 'Room summary',
+        goal: 'Summarize the room', success: 'Read the room', sourceSessionId: 'source', createdAt: 1,
+        steps: ['Read the latest messages'], parameters: [], allowedOrigins: ['https://example.com'],
+      }],
+    }
+    const roomTab = { id: 2, windowId: 1, active: false, title: 'Room', url: room } as chrome.tabs.Tab
+    const frontTab = { id: 1, windowId: 1, active: true, title: 'Other site', url: 'https://elsewhere.test/' } as chrome.tabs.Tab
+    const chromeMock = mockChrome({
+      localGet: async () => structuredClone(stored),
+      localSet: async items => { Object.assign(stored, structuredClone(items)) },
+      tabGet: async id => id === 2 ? roomTab : frontTab,
+      tabQuery: async query => query.active ? [frontTab] : [frontTab, roomTab],
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ backend: 'codex', scheduledSkillApiVersion: 1 }))))
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    await import('../src/background/index.ts')
+
+    const response = vi.fn()
+    // The cached side-panel URL and tab hint can lag the actual owner after a tab switch or page navigation.
+    chromeMock.onMessage.emit({ type: 'tandix.schedule', command: 'create', skillId: 'summary', tabId: 1, url: room + '#previous', minutes: 5, locale: 'en' },
+      { id: 'test-extension', url: 'chrome-extension://test/panel/index.html?tandixTab=2' }, response)
+    await vi.waitFor(() => { expect(response).toHaveBeenCalledWith({ ok: true }) })
+    const alarm = chromeMock.alarms.create.mock.calls.find(([name]) => typeof name === 'string' && name.startsWith(SCHEDULED_SKILL_ALARM))?.[0]
+    expect(typeof alarm).toBe('string')
+    response.mockClear()
+    chromeMock.onMessage.emit({ type: 'tandix.schedule', command: 'edit', id: String(alarm).slice(SCHEDULED_SKILL_ALARM.length),
+      minutes: 10, instructions: 'Only summarize messages about invoices.' },
+    { id: 'test-extension', url: 'chrome-extension://test/panel/index.html?tandixTab=2' }, response)
+    await vi.waitFor(() => { expect(response).toHaveBeenCalledWith({ ok: true }) })
+    expect(chromeMock.alarms.create).toHaveBeenCalledWith(alarm, { periodInMinutes: 10 })
+    chromeMock.alarms.onAlarm.emit({ name: String(alarm), scheduledTime: Date.now(), periodInMinutes: 10 })
+
+    await vi.waitFor(() => { expect(FakeWebSocket.instances).toHaveLength(1) })
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    await Promise.resolve()
+    socket.receive({ t: 'hello.ok', caps: { textOnly: true, snapshotMaxChars: 32_000, maxInteractiveItems: 60 } })
+    const reply = async (method: string, value: unknown, payload: unknown): Promise<void> => {
+      const request = await vi.waitFor(() => {
+        const sent = (socket.sent as Array<{ t: string; method: string; id: string; payload: unknown }>)
+          .find(item => item.t === 'rpc' && item.method === method)
+        expect(sent?.payload).toEqual(payload)
+        return sent!
+      })
+      socket.receive({ t: 'rpc.result', id: request.id, ok: true,
+        result: { type: 'response', rpcId: request.id, result: { ok: true, value } } })
+    }
+    const sessionId = 'scheduled-session'
+    await reply('session.create', { sessionId, scheduled: true }, { scheduled: true })
+    await reply('session.prompt', {}, { sessionId, mode: 'queue', content: [{ type: 'text', text: expect.stringMatching(/Room summary[\s\S]*Only summarize messages about invoices\./u) }] })
+    vi.mocked(chromeMock.tabs.get).mockClear()
+    socket.receive({ t: 'tool.call', id: 'read-room', name: 'browser_get_text', args: {}, expiresAt: Date.now() + 2000, sessionId })
+    await vi.waitFor(() => { expect(chromeMock.tabs.get).toHaveBeenCalledWith(2) })
+    expect(chromeMock.tabs.get).not.toHaveBeenCalledWith(1)
+    const event = (type: string, data: unknown): void => {
+      socket.receive({ t: 'event', frame: { rpcId: '', method: 'session/event', payload: { sessionId, event: { type, data } } } })
+    }
+    event('assistant/message', { message: { content: [{ type: 'text', text: 'Three new questions.\nTANDIX_RESULT: completed' }] } })
+    expect(stored[SCHEDULED_SKILLS_KEY]).toEqual([expect.objectContaining({ results: [] })])
+    event('turn/end', { status: 'completed' })
+    await reply('session.scheduledRelease', { released: true }, { sessionId })
+    await vi.waitFor(() => {
+      expect(stored[SCHEDULED_SKILLS_KEY]).toEqual([expect.objectContaining({
+        running: null, target: expect.objectContaining({ tabId: 2, url: room }),
+        results: [expect.objectContaining({ unread: true, status: 'completed', text: 'Three new questions.' })],
+      })])
+    })
+    expect(chrome.notifications.create).not.toHaveBeenCalled()
+  })
+
   it.each([1, 2])('isolates live/replayed local approvals and notification clicks to their owner (other window %i)', async (otherWindowId) => {
     const chromeMock = mockChrome({
       localGet: async () => ({ dshSettings: { bridgeUrl: 'wss://bridge.example/ext/bridge' } }),

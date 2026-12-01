@@ -549,6 +549,12 @@ export async function deleteChatSkill(id: string): Promise<ChatSkill[]> {
   return removePersistentSkill('chat', CHAT_SKILLS_STORAGE_KEY, id, next)
 }
 
+export function supportsScheduledSkillInputs(skill: ChatSkill): boolean {
+  return skill.parameters.every(parameter => parameter.type === 'secret'
+    ? !parameter.required && parameter.defaultValue === undefined
+    : !parameter.required || parameter.type === 'boolean' || String(parameter.defaultValue ?? '').trim() !== '')
+}
+
 export function buildChatSkillPrompt(skill: ChatSkill, values: Record<string, string>, locale: UiLocale): string {
   const inputs: Record<string, string | number | boolean> = {}
   for (const parameter of skill.parameters) {

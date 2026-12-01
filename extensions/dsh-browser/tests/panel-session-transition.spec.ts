@@ -8,6 +8,7 @@ import type { PanelApi } from '../src/panel/api.ts'
 import type { TabAffinityState } from '../src/background/tab-affinity.ts'
 import type { RecordingEventInput } from '../src/recording/schema.ts'
 import type { TeachState } from '../src/recording/state-machine.ts'
+import { SCHEDULED_CHAT_KEY, SCHEDULED_SKILLS_KEY, type ScheduledSkill, type ScheduledSkillRequest } from '../src/scheduled-skills.ts'
 import { BRIDGE_SESSION_PURGE_METHOD, type ServerFrame } from '@yuxianglin/dsh-bridge-browser/src/protocol.ts'
 
 let panelApi: PanelApi
@@ -118,6 +119,125 @@ describe('panel session transitions', () => {
       sessionId, backend: 'codex', kind: 'command', toolName: 'bash', command: `read-${sessionId}`,
     } } }
   }
+
+  it('shows both skill libraries and leaves a scheduled prompt and receipt in the current conversation', async () => {
+    const browserSkills = Array.from({ length: 4 }, (_, index) => ({
+      schemaVersion: 'tandix.agent-skill/v1', version: 1, id: `browser-${index}`, name: `Browser ${index}`,
+      goal: 'Read page', success: 'Read complete', sourceSessionId: 'source', createdAt: 1,
+      steps: ['Read the page'], parameters: [], allowedOrigins: [],
+    }))
+    const managedSkills = Array.from({ length: 9 }, (_, index) => ({
+      id: `managed-${index}`, name: `Managed ${index}`, description: 'Read page',
+      instructions: 'Read the page', sourceSessionId: 'source', createdAt: 1, updatedAt: 1,
+    }))
+    await chrome.storage.local.set({ 'tandix.chat-skills.v1': browserSkills, 'tandix.managed-skills.v1': managedSkills })
+    let onStorageChanged: (changes: Record<string, chrome.storage.StorageChange>, area: string) => void = () => {}
+    Object.assign(chrome.storage, { onChanged: {
+      addListener: (listener: typeof onStorageChanged) => { onStorageChanged = listener },
+      removeListener: vi.fn(),
+    } })
+    const sendMessage = vi.fn(async (request: Extract<ScheduledSkillRequest, { command: 'create-from-chat' }>) => {
+      const receipts = [{ id: 'receipt', sessionId: request.sessionId, afterRows: request.afterRows,
+        prompt: request.prompt, result: '已创建定时任务。' }]
+      await chrome.storage.local.set({ [SCHEDULED_CHAT_KEY]: receipts })
+      onStorageChanged({ [SCHEDULED_CHAT_KEY]: { newValue: receipts } }, 'local')
+      return { ok: true }
+    })
+    Object.assign(chrome.runtime, { sendMessage })
+    await renderConnected(null, 'codex')
+    const tab = { tabId: 2, windowId: 1, title: 'Room', url: 'https://example.test/room' }
+    await act(async () => onTabAffinity?.({ revision: 4, status: 'following', pinned: false,
+      controlled: tab, active: tab, visibleTabId: 2, tabs: [tab] }))
+
+    const prompt = '每 5 分钟检查当前聊天室并生成摘要。'
+    await act(async () => {
+      const composer = document.querySelector<HTMLTextAreaElement>('footer textarea')!
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, prompt)
+      composer.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => {
+      document.querySelector<HTMLTextAreaElement>('footer textarea')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ command: 'create-from-chat',
+      prompt, sessionId: 'session-current', tabId: 2 }))
+    expect(rpc).not.toHaveBeenCalledWith('session.prompt', expect.anything())
+    expect(document.querySelector('.scheduled-skills')).toBeNull()
+    expect(document.querySelector('.messages')?.textContent).toContain(prompt)
+    expect(document.querySelector('.messages')?.textContent).toContain('已创建定时任务。')
+
+    const tabs = document.querySelectorAll<HTMLButtonElement>('.workspace-nav button')
+    await act(async () => tabs[2]!.click())
+    expect(document.querySelector('.scheduled-form')).toBeNull()
+    await act(async () => document.querySelector<HTMLButtonElement>('.scheduled-skills .run-skills-browser-heading button')!.click())
+    expect(document.querySelectorAll('.scheduled-form optgroup option')).toHaveLength(13)
+    expect(document.querySelector('.scheduled-form select')?.textContent).toContain('Managed 8')
+    await act(async () => onTabAffinity?.({ revision: 5, status: 'following', pinned: false,
+      controlled: tab, active: { ...tab, url: '' }, visibleTabId: 2, tabs: [tab] }))
+    const select = document.querySelector<HTMLSelectElement>('.scheduled-form select')!
+    await act(async () => {
+      select.value = 'managed:managed-8'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(document.querySelector<HTMLButtonElement>('.scheduled-form [type="submit"]')?.disabled).toBe(false)
+    await act(async () => tabs[0]!.click())
+    expect(document.querySelector('.messages')?.textContent).toContain(prompt)
+  })
+
+  it('counts scheduled tasks and opens only the selected task’s results', async () => {
+    const room = { tabId: 2, url: 'https://example.test/room', title: 'Room' }
+    const jobs: ScheduledSkill[] = [
+      { id: 'with-results', skillId: '', skillKind: 'prompt', skillName: '问题摘要', instructions: '汇总新问题',
+        target: room, minutes: 5, locale: 'zh', enabled: true, running: null, results: [
+          { id: 'latest', status: 'completed', text: '最近一次摘要', unread: true, startedAt: 20, finishedAt: 21 },
+          { id: 'older', status: 'completed', text: '此前的摘要', unread: false, startedAt: 10, finishedAt: 11 },
+        ] },
+      { id: 'empty', skillId: 'check', skillName: '检查状态', target: room, minutes: 10, locale: 'zh',
+        enabled: false, running: null, results: [] },
+    ]
+    await chrome.storage.local.set({ [SCHEDULED_SKILLS_KEY]: jobs })
+    const sendMessage = vi.fn(async () => ({ ok: true }))
+    Object.assign(chrome.runtime, { sendMessage })
+    await renderConnected(null, 'codex')
+    const schedule = document.querySelectorAll<HTMLButtonElement>('.workspace-nav button')[2]!
+    expect(schedule.querySelector('.skills-tab-count')?.textContent).toBe('2')
+    expect(schedule.querySelector('[aria-label="有未读结果"]')).not.toBeNull()
+    await act(async () => schedule.click())
+    expect(document.querySelectorAll('.scheduled-skills .run-skills-list button')).toHaveLength(2)
+    expect(document.querySelector('.scheduled-details')).toBeNull()
+    expect(document.querySelector('.scheduled-skills')?.textContent).not.toContain('最近一次摘要')
+    expect(sendMessage).not.toHaveBeenCalled()
+    const tasks = document.querySelectorAll<HTMLButtonElement>('.scheduled-skills .run-skills-list button')
+    await act(async () => tasks[0]!.click())
+    expect(tasks[0]!.getAttribute('aria-pressed')).toBe('true')
+    expect(document.querySelector('.scheduled-result-text')?.textContent).toBe('最近一次摘要')
+    expect(sendMessage).toHaveBeenCalledWith({ type: 'tandix.schedule', command: 'read', id: 'with-results', resultId: 'latest' })
+    await act(async () => document.querySelectorAll<HTMLButtonElement>('.scheduled-history button')[1]!.click())
+    expect(document.querySelector('.scheduled-result-text')?.textContent).toBe('此前的摘要')
+    await act(async () => {
+      const edit = [...document.querySelectorAll<HTMLButtonElement>('.scheduled-actions button')].find(button => button.textContent === '编辑')
+      edit!.click()
+    })
+    const form = document.querySelector<HTMLFormElement>('.scheduled-edit')!
+    const interval = form.querySelector('input')!
+    const prompt = form.querySelector('textarea')!
+    expect(interval.value).toBe('5')
+    expect(prompt.value).toBe('汇总新问题')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(interval, '25')
+      interval.dispatchEvent(new Event('input', { bubbles: true }))
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, '将新问题整理成列表')
+      prompt.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+    expect(sendMessage).toHaveBeenCalledWith({ type: 'tandix.schedule', command: 'edit', id: 'with-results',
+      minutes: 25, instructions: '将新问题整理成列表' })
+    expect(document.querySelector('.scheduled-edit')).toBeNull()
+    expect(document.querySelector('.scheduled-result-text')?.textContent).toBe('此前的摘要')
+    await act(async () => tasks[1]!.click())
+    expect(document.querySelector('.scheduled-details')?.textContent).toContain('暂无执行结果')
+    expect(document.querySelector('.scheduled-result')).toBeNull()
+    expect(schedule.querySelector('.skills-tab-count')?.textContent).toBe('2')
+  })
 
   it('switches page chips without creating a session or replacing the shared conversation', async () => {
     panelApi.setActiveSession = vi.fn(async () => {})
